@@ -65,3 +65,9 @@ the live minimap (top-right): cyan dots are shards, the white dot is the shrine.
 - `screenshot-3-night-aurora.png` — night scene, aurora bands over the shrine (see `SCREENSHOTS.md`)
 
 Original game created for the make.fun "Make the best open world game" bounty.
+
+![make.fun](https://make.fun/badge/best-open-world-game-20261224-0000.svg)
+![rank](https://make.fun/badge/best-open-world-game-20261224-0000/qin031113/aurora-vale/rank.svg)
+![reward](https://make.fun/badge/best-open-world-game-20261224-0000/qin031113/aurora-vale/reward.svg)
+
+Bounty: https://make.fun/bounty/best-open-world-game-20261224-0000
