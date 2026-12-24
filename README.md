@@ -1,3 +1,5 @@
+[make.fun bounty](https://make.fun/bounty/best-open-world-game-20261224-0000)
+
 # Aurora Vale — Open World Adventure
 
 An original open-world mini-RPG in **one single HTML file** (`index.html`, ~31 KB).
