@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Aurora Vale — Open World Adventure</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1026;height:100%;overflow:hidden;font-family:"Segoe UI",system-ui,sans-serif}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100%}
+  canvas{box-shadow:0 0 60px rgba(80,200,255,.35);border-radius:8px;max-width:100vw;max-height:100vh}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+/* ============================================================
+   AURORA VALE — a tiny open-world adventure in one HTML file
+   Explore 5 biomes, recover 8 Star Shards, defeat the guardians,
+   level up, and reopen the Aurora Portal.
+   Controls: WASD/Arrows move · Shift sprint · Space/J or Click attack
+             E interact/open chest · H potion · P pause · M mute
+   ============================================================ */
+const cv=document.getElementById("game"), ctx=cv.getContext("2d");
+const W=cv.width, H=cv.height;
+const WORLD={w:3400,h:2500};
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const lerp=(a,b,t)=>a+(b-a)*t;
+// Seeded RNG so the world is identical every run (fair, screenshot-stable)
+let seed=20261224;
+function rnd(){seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;}
+function rr(a,b){return a+rnd()*(b-a);}
+function pick(arr){return arr[Math.floor(rnd()*arr.length)];}
+
+/* ---------- World generation: biomes, decor, loot ---------- */
+const biomes=[
+ {name:"Sunmeadow", x:0,   y:1100,w:1500,h:1400,c1:"#7ec850",c2:"#5da83c"},
+ {name:"Whisperwood",x:0,  y:0,   w:1600,h:1200,c1:"#3f7d4e",c2:"#2e5f3a"},
+ {name:"Ember Dunes",x:2100,y:1300,w:1300,h:1200,c1:"#e8c476",c2:"#d9a94f"},
+ {name:"Frostpeak",  x:1900,y:0,   w:1500,h:1100,c1:"#dceef7",c2:"#b8d4e8"},
+ {name:"Mirror Lake",x:1300,y:900, w:1100,h:900, c1:"#4aa3d8",c2:"#2f7fb8"},
+];
+function biomeAt(x,y){let b=biomes[0];for(const z of biomes)if(x>=z.x&&x<z.x+z.w&&y>=z.y&&y<z.y+z.h)b=z;return b;}
+const decor=[]; // trees, pines, cacti, rocks, flowers, crystals
+for(let i=0;i<900;i++){
+  const x=rr(40,WORLD.w-40),y=rr(40,WORLD.h-40),b=biomeAt(x,y);
+  if(b.name==="Mirror Lake"&&rnd()<0.85)continue;
+  let type="flower";
+  if(b.name==="Whisperwood")type=rnd()<0.75?"pine":"rock";
+  else if(b.name==="Sunmeadow")type=rnd()<0.3?"tree":rnd()<0.6?"flower":"grass";
+  else if(b.name==="Ember Dunes")type=rnd()<0.35?"cactus":rnd()<0.6?"rock":"bones";
+  else if(b.name==="Frostpeak")type=rnd()<0.4?"snowpine":rnd()<0.7?"crystal":"rock";
+  decor.push({x,y,type,s:rr(0.7,1.5),ph:rr(0,6.28),hue:rr(0,1)});
+}
+decor.sort((a,b)=>a.y-b.y);
+const shrine={x:1700,y:1250}; // portal shrine at world centre
+const shardSpots=[
+ {x:300,y:300},{x:1300,y:250},{x:2900,y:350},{x:3150,y:950},
+ {x:3000,y:2150},{x:2250,y:2250},{x:350,y:2150},{x:900,y:1650}];
+const shards=shardSpots.map((p,i)=>({x:p.x,y:p.y,id:i,got:false,ph:rr(0,6.28)}));
+const chests=[];for(let i=0;i<10;i++){const x=rr(200,WORLD.w-200),y=rr(200,WORLD.h-200);
+  if(biomeAt(x,y).name!=="Mirror Lake")chests.push({x,y,opened:false,gold:Math.floor(rr(15,60))});}
+
+/* ---------- Entities ---------- */
+const player={x:1700,y:1450,r:16,hp:100,maxhp:100,lv:1,xp:0,xpNext:40,speed:235,
+  dir:1,atkCd:0,atkT:0,hurtT:0,stam:100,potions:3,gold:0,face:{x:0,y:1},walkPh:0};
+const cam={x:player.x-W/2,y:player.y-H/2};
+const ENEMY_TYPES={
+  slime:{hp:30,sp:70,dmg:8,xp:14,r:17,c:"#58d68a",name:"Slime"},
+  wolf:{hp:45,sp:150,dmg:12,xp:24,r:16,c:"#8d99ae",name:"Dire Wolf"},
+  golem:{hp:160,sp:48,dmg:22,xp:70,r:30,c:"#b08968",name:"Shard Golem"},
+  wraith:{hp:70,sp:105,dmg:16,xp:45,r:18,c:"#b388ff",name:"Frost Wraith"},
+};
+let enemies=[];
+function spawnEnemy(type,x,y){const t=ENEMY_TYPES[type];
+  enemies.push({type,x,y,hx:x,hy:y,r:t.r,hp:t.hp,maxhp:t.hp,sp:t.sp,dmg:t.dmg,xp:t.xp,c:t.c,
+    name:t.name,atkCd:0,hurtT:0,ph:rr(0,6.28),aggro:false});}
+// Guardians watch each shard; wildlife roams the biomes
+shards.forEach((s,i)=>{spawnEnemy(i%3===2?"golem":i%3===1?"wolf":"slime",s.x+90,s.y+40);
+  if(i%2===0)spawnEnemy("slime",s.x-90,s.y+70);});
+for(let i=0;i<26;i++){const x=rr(150,WORLD.w-150),y=rr(150,WORLD.h-150),b=biomeAt(x,y);
+  if(b.name==="Mirror Lake")continue;
+  if(Math.hypot(x-1700,y-1450)<460)continue; // keep spawn area safe
+  spawnEnemy(b.name==="Frostpeak"?"wraith":b.name==="Whisperwood"?"wolf":"slime",x,y);}
+let particles=[],floaters=[],projectiles=[];
+let state="title"; // title | play | pause | win | dead
+let time=0,dayT=0.32,kills=0,muted=false,questMsg="",questT=0,shake=0;
+const keys={};let mouse={x:W/2,y:H/2,down:false};
+
+/* ---------- Tiny synth (no audio files, works offline) ---------- */
+let AC=null;
+function beep(f,d,type,g){if(muted)return;try{AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+  const o=AC.createOscillator(),gn=AC.createGain();o.type=type||"sine";o.frequency.value=f;
+  gn.gain.setValueAtTime(g||0.06,AC.currentTime);gn.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+d);
+  o.connect(gn);gn.connect(AC.destination);o.start();o.stop(AC.currentTime+d);}catch(e){}}
+const sfx={hit:()=>beep(180,.08,"square",.05),kill:()=>{beep(520,.15,"triangle",.07);setTimeout(()=>beep(780,.2,"triangle",.07),70);},
+ shard:()=>{[660,880,1320].forEach((f,i)=>setTimeout(()=>beep(f,.25,"sine",.08),i*90));},
+ hurt:()=>beep(120,.15,"sawtooth",.06),level:()=>{[523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,.3,"triangle",.08),i*100));},
+ chest:()=>{beep(440,.12,"triangle",.07);setTimeout(()=>beep(880,.2,"triangle",.07),90);}};
+
+/* ---------- Input ---------- */
+addEventListener("keydown",e=>{keys[e.key.toLowerCase()]=true;
+  if([" ","arrowup","arrowdown"].includes(e.key.toLowerCase()))e.preventDefault();
+  if(state==="title"&&(e.key==="Enter"||e.key===" "))startGame();
+  else if(state==="play"&&e.key.toLowerCase()==="p")state="pause";
+  else if(state==="pause"&&e.key.toLowerCase()==="p")state="play";
+  else if((state==="win"||state==="dead")&&e.key.toLowerCase()==="r")location.reload();
+  if(e.key.toLowerCase()==="m")muted=!muted;
+  if(state==="play"&&e.key.toLowerCase()==="h")usePotion();
+  if(state==="play"&&e.key.toLowerCase()==="e")interact();
+});
+addEventListener("keyup",e=>keys[e.key.toLowerCase()]=false);
+cv.addEventListener("mousemove",e=>{const r=cv.getBoundingClientRect();
+  mouse.x=(e.clientX-r.left)*W/r.width;mouse.y=(e.clientY-r.top)*H/r.height;});
+cv.addEventListener("mousedown",()=>{mouse.down=true;if(state==="title")startGame();});
+addEventListener("mouseup",()=>mouse.down=false);
+function startGame(){if(state!=="title")return;state="play";
+  showQuest("Quest: Recover the 8 Star Shards ✦ then return to the shrine");}
+function showQuest(m){questMsg=m;questT=5;}
+function usePotion(){if(player.potions>0&&player.hp<player.maxhp){player.potions--;
+  player.hp=Math.min(player.maxhp,player.hp+45);floater(player.x,player.y-30,"+45 HP","#7dff9a");beep(700,.2,"sine",.07);}}
+function interact(){for(const c of chests){if(!c.opened&&dist(player,c)<55){c.opened=true;
+  player.gold+=c.gold;if(rnd()<0.5)player.potions++;sfx.chest();
+  floater(c.x,c.y-34,"+"+c.gold+" gold","#ffd94d");burst(c.x,c.y,"#ffd94d",16);return;}}}
+function floater(x,y,txt,c){floaters.push({x,y,txt,c,t:1.4});}
+function burst(x,y,c,n){for(let i=0;i<n;i++){const a=rr(0,6.28),v=rr(40,220);
+  particles.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,t:rr(.4,1),c,r:rr(2,5)});}}
+
+/* ---------- Combat & progression ---------- */
+function gainXp(n){player.xp+=n;while(player.xp>=player.xpNext){player.xp-=player.xpNext;
+  player.lv++;player.xpNext=Math.floor(player.xpNext*1.55);
+  player.maxhp+=18;player.hp=player.maxhp;sfx.level();
+  floater(player.x,player.y-46,"LEVEL "+player.lv+"!","#ffe066");burst(player.x,player.y,"#ffe066",30);
+  showQuest("Level "+player.lv+"! Max HP up, fully healed.");}}
+function attack(){if(player.atkCd>0)return;player.atkCd=0.34;player.atkT=0.18;sfx.hit();
+  const dmg=16+player.lv*5;
+  for(const e of enemies){const d=dist(player,e);
+    if(d<105+e.r){const ang=Math.atan2(e.y-player.y,e.x-player.x);
+      const fang=Math.atan2(player.face.y,player.face.x);
+      let da=Math.abs(ang-fang);if(da>Math.PI)da=2*Math.PI-da;
+      if(da<1.25||d<48){e.hp-=dmg;e.hurtT=0.15;e.aggro=true;
+        e.x+=Math.cos(ang)*26;e.y+=Math.sin(ang)*26;
+        floater(e.x,e.y-e.r-8,"-"+dmg,"#fff");burst(e.x,e.y,e.c,7);
+        if(e.hp<=0&&!e.dead){e.dead=true;kills++;gainXp(e.xp);sfx.kill();
+          burst(e.x,e.y,e.c,26);floater(e.x,e.y-40,"+"+e.xp+" XP","#9be7ff");
+          if(rnd()<0.3){player.potions++;floater(e.x,e.y-58,"+1 Potion","#ff9db1");}}}}}}
+function hurtPlayer(dmg){if(player.hurtT>0)return;player.hp-=dmg;player.hurtT=0.55;shake=7;sfx.hurt();
+  floater(player.x,player.y-34,"-"+dmg,"#ff6b6b");burst(player.x,player.y,"#ff6b6b",10);
+  if(player.hp<=0){player.hp=0;state="dead";}}
+
+/* ---------- Update ---------- */
+function update(dt){
+  time+=dt;dayT=(dayT+dt/240)%1; // 4-minute day/night cycle
+  if(questT>0)questT-=dt;
+  if(state!=="play")return;
+  let mx=(keys["d"]||keys["arrowright"]?1:0)-(keys["a"]||keys["arrowleft"]?1:0);
+  let my=(keys["s"]||keys["arrowdown"]?1:0)-(keys["w"]||keys["arrowup"]?1:0);
+  const sprint=(keys["shift"])&&player.stam>1&&(mx||my);
+  player.stam=clamp(player.stam+(sprint?-32*dt:20*dt),0,100);
+  if(mx||my){const L=Math.hypot(mx,my);mx/=L;my/=L;player.face={x:mx,y:my};
+    if(mx)player.dir=mx>0?1:-1;player.walkPh+=dt*(sprint?13:9);
+    const sp=player.speed*(sprint?1.55:1);
+    player.x=clamp(player.x+mx*sp*dt,30,WORLD.w-30);
+    player.y=clamp(player.y+my*sp*dt,30,WORLD.h-30);
+    if(biomeAt(player.x,player.y).name==="Mirror Lake"){player.x-=mx*sp*dt*0.45;player.y-=my*sp*dt*0.45;}}
+  if(mouse.down){const wx=cam.x+mouse.x,wy=cam.y+mouse.y;
+    const a=Math.atan2(wy-player.y,wx-player.x);player.face={x:Math.cos(a),y:Math.sin(a)};
+    player.dir=player.face.x>=0?1:-1;}
+  if(keys[" "]||keys["j"]||mouse.down)attack();
+  player.atkCd-=dt;player.atkT-=dt;player.hurtT-=dt;
+  // Shards
+  for(const s of shards)if(!s.got&&dist(player,s)<46){s.got=true;sfx.shard();
+    burst(s.x,s.y,"#aef3ff",36);gainXp(35);
+    const n=shards.filter(q=>q.got).length;
+    showQuest(n<8?("Star Shard recovered! "+n+" / 8"):"All 8 shards! Return to the Aurora Shrine ✦");}
+  // Portal victory
+  if(shards.every(s=>s.got)&&dist(player,shrine)<80){state="win";sfx.level();burst(shrine.x,shrine.y,"#aef3ff",80);}
+  // Enemies AI: wander → chase → attack
+  for(const e of enemies){if(e.dead)continue;e.hurtT-=dt;e.atkCd-=dt;
+    const d=dist(player,e);if(d<330)e.aggro=true;if(d>620)e.aggro=false;
+    let tx,ty,sp=e.sp;
+    if(e.aggro){tx=player.x;ty=player.y;}
+    else{tx=e.hx+Math.sin(time*0.4+e.ph)*120;ty=e.hy+Math.cos(time*0.33+e.ph)*120;sp*=0.35;}
+    const a=Math.atan2(ty-e.y,tx-e.x);
+    if(!(e.aggro&&d<e.r+player.r+4)){e.x+=Math.cos(a)*sp*dt;e.y+=Math.sin(a)*sp*dt;}
+    e.x=clamp(e.x,30,WORLD.w-30);e.y=clamp(e.y,30,WORLD.h-30);
+    if(e.aggro&&d<e.r+player.r+10&&e.atkCd<=0){e.atkCd=0.9;hurtPlayer(e.dmg);}}
+  enemies=enemies.filter(e=>!e.dead);
+  for(const p of particles){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=0.92;p.vy*=0.92;p.t-=dt;}
+  particles=particles.filter(p=>p.t>0);
+  for(const f of floaters){f.y-=34*dt;f.t-=dt;}floaters=floaters.filter(f=>f.t>0);
+  cam.x=clamp(lerp(cam.x,player.x-W/2,1-Math.pow(0.001,dt)),0,WORLD.w-W);
+  cam.y=clamp(lerp(cam.y,player.y-H/2,1-Math.pow(0.001,dt)),0,WORLD.h-H);
+  shake=Math.max(0,shake-dt*26);
+}
+
+/* ---------- Drawing helpers ---------- */
+function rr2(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function shadow(x,y,rx){ctx.fillStyle="rgba(0,0,0,.22)";ctx.beginPath();
+  ctx.ellipse(x,y,rx,rx*0.36,0,0,6.29);ctx.fill();}
+function drawDecor(d,sx,sy){
+  const s=d.s;shadow(sx,sy+4,16*s);
+  if(d.type==="pine"||d.type==="snowpine"){const c=d.type==="pine"?"#1f5c38":"#3d7a8c";
+    ctx.fillStyle="#6b4a2b";ctx.fillRect(sx-3*s,sy-8*s,6*s,12*s);
+    for(let i=0;i<3;i++){ctx.fillStyle=i?c:"#2a7046";ctx.beginPath();
+      const w=(30-i*7)*s,top=sy-(26+i*20)*s;ctx.moveTo(sx-w/2,top+24*s);ctx.lineTo(sx,top);ctx.lineTo(sx+w/2,top+24*s);ctx.fill();}
+    if(d.type==="snowpine"){ctx.fillStyle="rgba(255,255,255,.85)";ctx.beginPath();
+      ctx.moveTo(sx-8*s,sy-52*s);ctx.lineTo(sx,sy-66*s);ctx.lineTo(sx+8*s,sy-52*s);ctx.fill();}}
+  else if(d.type==="tree"){ctx.fillStyle="#7a5230";ctx.fillRect(sx-4*s,sy-16*s,8*s,20*s);
+    ctx.fillStyle="#3e9e4f";for(const[o,r]of[[-14,-26,17],[14,-26,17],[0,-42,21]]){
+      ctx.beginPath();ctx.arc(sx+o*s,sy+r*0+ (o===0?-42:-26)*s,r*s,0,6.29);ctx.fill();}
+    ctx.fillStyle="#57c46a";ctx.beginPath();ctx.arc(sx-6*s,sy-44*s,12*s,0,6.29);ctx.fill();
+    ctx.fillStyle="#ff8fa3";for(let i=0;i<4;i++){ctx.beginPath();
+      ctx.arc(sx+Math.sin(d.ph+i*1.7)*16*s,sy-34*s+Math.cos(d.ph+i*2.1)*10*s,2.6*s,0,6.29);ctx.fill();}}
+  else if(d.type==="cactus"){ctx.fillStyle="#3f9e63";rr2(sx-6*s,sy-42*s,12*s,46*s,6*s);ctx.fill();
+    rr2(sx-18*s,sy-30*s,8*s,18*s,4*s);ctx.fill();rr2(sx+10*s,sy-36*s,8*s,22*s,4*s);ctx.fill();
+    ctx.fillStyle="#ff7b9c";ctx.beginPath();ctx.arc(sx,sy-44*s,4*s,0,6.29);ctx.fill();}
+  else if(d.type==="rock"){ctx.fillStyle="#8a93a3";ctx.beginPath();
+    ctx.moveTo(sx-16*s,sy+4*s);ctx.lineTo(sx-8*s,sy-14*s);ctx.lineTo(sx+6*s,sy-18*s);
+    ctx.lineTo(sx+16*s,sy+4*s);ctx.closePath();ctx.fill();
+    ctx.fillStyle="#aab3c2";ctx.beginPath();ctx.moveTo(sx-8*s,sy-14*s);
+    ctx.lineTo(sx+6*s,sy-18*s);ctx.lineTo(sx+2*s,sy-2*s);ctx.closePath();ctx.fill();}
+  else if(d.type==="crystal"){ctx.fillStyle="rgba(140,230,255,.9)";
+    for(const[o,h]of[[-8,26],[0,40],[9,30]]){ctx.beginPath();ctx.moveTo(sx+(o-6)*s,sy+4*s);
+      ctx.lineTo(sx+o*s,sy-h*s);ctx.lineTo(sx+(o+6)*s,sy+4*s);ctx.fill();}}
+  else if(d.type==="bones"){ctx.strokeStyle="#f2ead8";ctx.lineWidth=3*s;ctx.beginPath();
+    ctx.arc(sx,sy,13*s,3.4,6.0);ctx.stroke();
+    for(let i=0;i<4;i++){ctx.beginPath();ctx.moveTo(sx-12*s+i*8*s,sy-2*s);
+      ctx.lineTo(sx-12*s+i*8*s,sy-13*s);ctx.stroke();}}
+  else if(d.type==="flower"){const cols=["#ff8fa3","#ffd94d","#c39bff","#ffffff"];
+    ctx.strokeStyle="#3e9e4f";ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(sx,sy-9*s);ctx.stroke();
+    ctx.fillStyle=cols[Math.floor(d.hue*4)];for(let i=0;i<5;i++){ctx.beginPath();
+      ctx.arc(sx+Math.cos(i*1.256)*4.5*s,sy-11*s+Math.sin(i*1.256)*4.5*s,3.4*s,0,6.29);ctx.fill();}
+    ctx.fillStyle="#ffdf5e";ctx.beginPath();ctx.arc(sx,sy-11*s,2.6*s,0,6.29);ctx.fill();}
+  else{ctx.strokeStyle="#4da653";ctx.lineWidth=2.4;
+    for(let i=-1;i<2;i++){ctx.beginPath();ctx.moveTo(sx+i*5*s,sy);
+      ctx.quadraticCurveTo(sx+i*7*s,sy-9*s,sx+(i*8+Math.sin(time*2+d.ph)*2)*s,sy-14*s);ctx.stroke();}}
+}
+function drawPlayer(sx,sy){
+  const bob=Math.abs(Math.sin(player.walkPh))*3;
+  shadow(sx,sy+16,17);
+  if(player.hurtT>0&&Math.floor(time*16)%2===0)ctx.globalAlpha=0.45;
+  // cloak
+  ctx.fillStyle="#5b4bc4";ctx.beginPath();ctx.moveTo(sx-14,sy+16-bob);
+  ctx.quadraticCurveTo(sx-16,sy-14-bob,sx,sy-20-bob);
+  ctx.quadraticCurveTo(sx+16,sy-14-bob,sx+14,sy+16-bob);ctx.closePath();ctx.fill();
+  ctx.fillStyle="#7a68e8";ctx.beginPath();ctx.moveTo(sx-9,sy+14-bob);
+  ctx.quadraticCurveTo(sx-10,sy-10-bob,sx,sy-16-bob);
+  ctx.quadraticCurveTo(sx+10,sy-10-bob,sx+9,sy+14-bob);ctx.closePath();ctx.fill();
+  // head + hood
+  ctx.fillStyle="#ffd9b3";ctx.beginPath();ctx.arc(sx,sy-22-bob,10,0,6.29);ctx.fill();
+  ctx.fillStyle="#46389e";ctx.beginPath();ctx.arc(sx,sy-25-bob,11,Math.PI*0.95,Math.PI*2.05);ctx.fill();
+  ctx.beginPath();ctx.moveTo(sx-11,sy-25-bob);ctx.lineTo(sx,sy-42-bob);ctx.lineTo(sx+11,sy-25-bob);ctx.fill();
+  ctx.fillStyle="#222";ctx.beginPath();ctx.arc(sx+player.dir*4,sy-22-bob,1.8,0,6.29);ctx.fill();
+  // scarf
+  ctx.fillStyle="#ffb84d";rr2(sx-9,sy-15-bob,18,6,3);ctx.fill();
+  // sword swing
+  const fa=Math.atan2(player.face.y,player.face.x);
+  if(player.atkT>0){const pr=1-player.atkT/0.18,a=fa-1.2+pr*2.4;
+    ctx.strokeStyle="rgba(190,240,255,.85)";ctx.lineWidth=16;ctx.beginPath();
+    ctx.arc(sx,sy-8,72,fa-1.2,fa-1.2+pr*2.4);ctx.stroke();
+    ctx.strokeStyle="#e8f6ff";ctx.lineWidth=5;ctx.beginPath();
+    ctx.moveTo(sx+Math.cos(a)*20,sy-8+Math.sin(a)*20);
+    ctx.lineTo(sx+Math.cos(a)*86,sy-8+Math.sin(a)*86);ctx.stroke();}
+  else{const hx=sx+player.dir*15,hy=sy-2-bob;
+    ctx.strokeStyle="#dfe9f5";ctx.lineWidth=4.5;ctx.beginPath();
+    ctx.moveTo(hx,hy);ctx.lineTo(hx+player.dir*16,hy+16);ctx.stroke();
+    ctx.strokeStyle="#8a6d3b";ctx.lineWidth=4;ctx.beginPath();
+    ctx.moveTo(hx-player.dir*3,hy-3);ctx.lineTo(hx+player.dir*3,hy+3);ctx.stroke();}
+  ctx.globalAlpha=1;
+}
+function drawEnemy(e,sx,sy){
+  const sq=1+Math.sin(time*6+e.ph)*0.08;shadow(sx,sy+e.r*0.8,e.r);
+  ctx.save();ctx.translate(sx,sy);ctx.scale(1,sq);
+  ctx.fillStyle=e.hurtT>0?"#ffffff":e.c;
+  if(e.type==="slime"){ctx.beginPath();ctx.arc(0,0,e.r,Math.PI,0);
+    ctx.quadraticCurveTo(e.r,e.r*0.8,0,e.r*0.8);ctx.quadraticCurveTo(-e.r,e.r*0.8,-e.r,0);ctx.fill();
+    ctx.fillStyle="rgba(255,255,255,.5)";ctx.beginPath();ctx.arc(-6,-9,5,0,6.29);ctx.fill();}
+  else if(e.type==="wolf"){ctx.beginPath();ctx.ellipse(0,0,e.r+5,e.r-3,0,0,6.29);ctx.fill();
+    ctx.beginPath();ctx.arc(e.r+2,-6,10,0,6.29);ctx.fill();
+    ctx.beginPath();ctx.moveTo(e.r-4,-14);ctx.lineTo(e.r,-24);ctx.lineTo(e.r+6,-14);ctx.fill();
+    ctx.strokeStyle=e.c;ctx.lineWidth=6;ctx.beginPath();ctx.moveTo(-e.r-4,0);
+    ctx.quadraticCurveTo(-e.r-16,-8,-e.r-20,-18);ctx.stroke();}
+  else if(e.type==="golem"){rr2(-e.r,-e.r,e.r*2,e.r*2,9);ctx.fill();
+    ctx.fillStyle="rgba(0,0,0,.18)";rr2(-e.r,-e.r,e.r*2,16,9);ctx.fill();
+    ctx.fillStyle="#ffd94d";ctx.beginPath();ctx.arc(0,-4,7+Math.sin(time*4)*1.5,0,6.29);ctx.fill();
+    ctx.fillStyle="#7c5a3a";rr2(-e.r-13,-8,13,30,6);ctx.fill();rr2(e.r,-8,13,30,6);ctx.fill();}
+  else{ctx.globalAlpha=0.88;ctx.beginPath();ctx.moveTo(-e.r,e.r);
+    ctx.quadraticCurveTo(-e.r,-e.r,0,-e.r-6);ctx.quadraticCurveTo(e.r,-e.r,e.r,e.r);
+    for(let i=0;i<4;i++)ctx.lineTo(e.r-(i+0.5)*e.r/2,e.r-9),ctx.lineTo(e.r-(i+1)*e.r/2,e.r);
+    ctx.fill();ctx.globalAlpha=1;}
+  ctx.fillStyle="#1c2430";
+  ctx.beginPath();ctx.arc(-5,-4,2.4,0,6.29);ctx.arc(6,-4,2.4,0,6.29);ctx.fill();
+  ctx.restore();
+  if(e.hp<e.maxhp){ctx.fillStyle="rgba(0,0,0,.45)";rr2(sx-24,sy-e.r-20,48,6,3);ctx.fill();
+    ctx.fillStyle=e.hp/e.maxhp>0.35?"#69e58a":"#ff6b6b";
+    rr2(sx-23,sy-e.r-19,46*clamp(e.hp/e.maxhp,0,1),4,2);ctx.fill();}
+  if(e.aggro){ctx.fillStyle="#ffdf5e";ctx.font="bold 17px sans-serif";ctx.textAlign="center";
+    ctx.fillText("!",sx,sy-e.r-26);}
+}
+
+/* ---------- Render ---------- */
+function render(){
+  const shx=(Math.random()-0.5)*shake,shy=(Math.random()-0.5)*shake;
+  // ground biomes
+  for(const b of biomes){const g=ctx.createLinearGradient(0,b.y-cam.y,0,b.y+b.h-cam.y);
+    g.addColorStop(0,b.c1);g.addColorStop(1,b.c2);ctx.fillStyle=g;
+    ctx.fillRect(b.x-cam.x+shx,b.y-cam.y+shy,b.w,b.h);}
+  // lake sparkle + shore
+  ctx.strokeStyle="rgba(255,255,255,.5)";ctx.lineWidth=3;
+  ctx.strokeRect(1300-cam.x+shx,900-cam.y+shy,1100,900);
+  ctx.strokeStyle="rgba(255,255,255,.35)";ctx.lineWidth=2;
+  for(let i=0;i<26;i++){const lx=1350+((i*173)%1000)-cam.x+shx,ly=950+((i*271)%800)-cam.y+shy;
+    if(lx>-60&&lx<W+60&&ly>-20&&ly<H+20){ctx.beginPath();
+      ctx.moveTo(lx,ly);ctx.lineTo(lx+34+Math.sin(time*2+i)*8,ly);ctx.stroke();}}
+  // paths to shrine
+  ctx.strokeStyle="rgba(222,196,150,.55)";ctx.lineWidth=34;ctx.lineCap="round";
+  ctx.beginPath();ctx.moveTo(200-cam.x,2250-cam.y);ctx.quadraticCurveTo(1100-cam.x,1700-cam.y,shrine.x-cam.x,shrine.y-cam.y);
+  ctx.quadraticCurveTo(2500-cam.x,900-cam.y,3050-cam.x,420-cam.y);ctx.stroke();
+  // shrine + portal
+  const px=shrine.x-cam.x+shx,py=shrine.y-cam.y+shy,open=shards.every(s=>s.got);
+  shadow(px,py+44,74);
+  ctx.fillStyle="#9aa7bd";for(let i=0;i<8;i++){const a=i/8*6.283;
+    ctx.save();ctx.translate(px+Math.cos(a)*66,py+Math.sin(a)*40);ctx.rotate(a+1.57);
+    rr2(-9,-30,18,58,5);ctx.fill();ctx.restore();}
+  const pg=ctx.createRadialGradient(px,py-30,4,px,py-30,open?66:40);
+  pg.addColorStop(0,open?"rgba(220,255,255,.98)":"rgba(170,200,255,.55)");
+  pg.addColorStop(0.55,open?"rgba(110,220,255,.85)":"rgba(120,140,220,.28)");
+  pg.addColorStop(1,"rgba(160,90,255,0)");
+  ctx.fillStyle=pg;ctx.beginPath();ctx.ellipse(px,py-30,open?52:32,open?78:52,0,0,6.29);ctx.fill();
+  ctx.strokeStyle=open?"#aef3ff":"rgba(190,210,255,.6)";ctx.lineWidth=3;
+  ctx.beginPath();ctx.ellipse(px,py-30,open?52:32,open?78:52,0,0,6.29);ctx.stroke();
+  for(let i=0;i<14;i++){const a=time*1.4+i*0.45,r=open?62:42;
+    ctx.fillStyle="rgba(190,245,255,.9)";ctx.beginPath();
+    ctx.arc(px+Math.cos(a)*r,py-30+Math.sin(a)*r*1.35,2.4,0,6.29);ctx.fill();}
+  ctx.fillStyle="#fff";ctx.font="bold 15px sans-serif";ctx.textAlign="center";
+  ctx.shadowColor="rgba(0,0,0,.6)";ctx.shadowBlur=5;
+  ctx.fillText(open?"✦ AURORA PORTAL OPEN ✦":"Aurora Shrine",px,py+66);ctx.shadowBlur=0;
+  // chests
+  for(const c of chests){const sx=c.x-cam.x+shx,sy=c.y-cam.y+shy;
+    if(sx<-60||sx>W+60||sy<-60||sy>H+60)continue;shadow(sx,sy+12,22);
+    ctx.fillStyle="#8a5a2b";rr2(sx-20,sy-10,40,24,4);ctx.fill();
+    ctx.fillStyle=c.opened?"#6e451f":"#a8743a";rr2(sx-20,sy-(c.opened?22:16),40,13,6);ctx.fill();
+    ctx.fillStyle="#ffd94d";rr2(sx-4,sy-9,8,11,2);ctx.fill();
+    if(!c.opened&&dist(player,c)<55){ctx.fillStyle="#fff";ctx.font="bold 14px sans-serif";
+      ctx.textAlign="center";ctx.fillText("E — Open",sx,sy-30);}}
+  // shards (glowing, bobbing, light beam so players can spot them)
+  for(const s of shards){if(s.got)continue;const sx=s.x-cam.x+shx,sy=s.y-cam.y+shy;
+    if(sx<-90||sx>W+90||sy<-260||sy>H+90)continue;
+    const bob=Math.sin(time*2.4+s.ph)*7;
+    const beam=ctx.createLinearGradient(0,sy-230,0,sy);
+    beam.addColorStop(0,"rgba(150,240,255,0)");beam.addColorStop(1,"rgba(150,240,255,.34)");
+    ctx.fillStyle=beam;ctx.fillRect(sx-9,sy-230,18,230);
+    const glow=ctx.createRadialGradient(sx,sy+bob,2,sx,sy+bob,52);
+    glow.addColorStop(0,"rgba(210,255,255,.95)");glow.addColorStop(1,"rgba(90,200,255,0)");
+    ctx.fillStyle=glow;ctx.beginPath();ctx.arc(sx,sy+bob,52,0,6.29);ctx.fill();
+    ctx.fillStyle="#bffcff";ctx.beginPath();ctx.moveTo(sx,sy-24+bob);
+    ctx.lineTo(sx+13,sy+bob);ctx.lineTo(sx,sy+24+bob);ctx.lineTo(sx-13,sy+bob);ctx.closePath();ctx.fill();
+    ctx.fillStyle="#ffffff";ctx.beginPath();ctx.moveTo(sx,sy-24+bob);
+    ctx.lineTo(sx+6,sy+bob);ctx.lineTo(sx,sy+10+bob);ctx.lineTo(sx-6,sy+bob);ctx.closePath();ctx.fill();}
+  // decor + actors sorted by depth
+  const drawList=[];
+  for(const d of decor){const sx=d.x-cam.x+shx,sy=d.y-cam.y+shy;
+    if(sx>-70&&sx<W+70&&sy>-90&&sy<H+70)drawList.push({y:d.y,f:()=>drawDecor(d,sx,sy)});}
+  for(const e of enemies){const sx=e.x-cam.x+shx,sy=e.y-cam.y+shy;
+    if(sx>-80&&sx<W+80&&sy>-80&&sy<H+80)drawList.push({y:e.y,f:()=>drawEnemy(e,sx,sy)});}
+  drawList.push({y:player.y,f:()=>drawPlayer(player.x-cam.x+shx,player.y-cam.y+shy)});
+  drawList.sort((a,b)=>a.y-b.y).forEach(o=>o.f());
+  for(const p of particles){ctx.globalAlpha=clamp(p.t,0,1);ctx.fillStyle=p.c;
+    ctx.beginPath();ctx.arc(p.x-cam.x+shx,p.y-cam.y+shy,p.r,0,6.29);ctx.fill();}
+  ctx.globalAlpha=1;
+  ctx.font="bold 16px sans-serif";ctx.textAlign="center";
+  for(const f of floaters){ctx.globalAlpha=clamp(f.t,0,1);
+    ctx.fillStyle="rgba(0,0,0,.55)";ctx.fillText(f.txt,f.x-cam.x+shx+1,f.y-cam.y+shy+1);
+    ctx.fillStyle=f.c;ctx.fillText(f.txt,f.x-cam.x+shx,f.y-cam.y+shy);}
+  ctx.globalAlpha=1;
+  // day/night tint + aurora at night
+  const night=clamp(Math.sin((dayT-0.25)*6.283)*-1,0,1)*0.42;
+  if(night>0.03){ctx.fillStyle="rgba(14,18,58,"+night+")";ctx.fillRect(0,0,W,H);
+    for(let band=0;band<3;band++){ctx.beginPath();
+      for(let x=0;x<=W;x+=32){const y=52+band*34+Math.sin(x*0.006+time*0.7+band*1.7)*26;
+        x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);}
+      ctx.strokeStyle=["rgba(90,255,190,","rgba(90,200,255,","rgba(190,120,255,"][band]+(night*0.75)+")";
+      ctx.lineWidth=17-band*4;ctx.stroke();}}
+  // vignette
+  const vg=ctx.createRadialGradient(W/2,H/2,H*0.42,W/2,H/2,H*0.95);
+  vg.addColorStop(0,"rgba(0,0,0,0)");vg.addColorStop(1,"rgba(5,8,25,.42)");
+  ctx.fillStyle=vg;ctx.fillRect(0,0,W,H);
+  if(state!=="title")drawHUD();
+  if(state==="title")drawTitle();
+  if(state==="pause")overlay("PAUSED","Press P to continue");
+  if(state==="win")overlay("✦ THE AURORA RETURNS ✦",
+    "You reopened the portal in "+fmtTime(time)+" · Level "+player.lv+" · "+kills+" foes defeated · "+player.gold+" gold\nPress R to play again");
+  if(state==="dead")overlay("THE VALE CLAIMS YOU…",
+    "Shards found: "+shards.filter(s=>s.got).length+" / 8 · Level "+player.lv+" · "+kills+" foes defeated\nPress R to try again");
+}
+function fmtTime(t){const m=Math.floor(t/60),s=Math.floor(t%60);return m+":"+(s<10?"0":"")+s;}
+function bar(x,y,w,h,frac,c,label){ctx.fillStyle="rgba(8,12,30,.62)";rr2(x-2,y-2,w+4,h+4,7);ctx.fill();
+  ctx.fillStyle="rgba(255,255,255,.16)";rr2(x,y,w,h,5);ctx.fill();
+  ctx.fillStyle=c;if(frac>0){rr2(x,y,Math.max(8,w*clamp(frac,0,1)),h,5);ctx.fill();}
+  ctx.fillStyle="#fff";ctx.font="bold 12px sans-serif";ctx.textAlign="left";
+  ctx.fillText(label,x+7,y+h-3);}
+function drawHUD(){
+  bar(22,22,250,18,player.hp/player.maxhp,"#ff5d73","HP "+Math.ceil(player.hp)+" / "+player.maxhp);
+  bar(22,48,250,13,player.stam/100,"#ffd94d","Stamina");
+  bar(22,68,250,13,player.xp/player.xpNext,"#54c8ff","Lv "+player.lv+"  XP "+player.xp+" / "+player.xpNext);
+  ctx.fillStyle="rgba(8,12,30,.62)";rr2(22,92,250,34,8);ctx.fill();
+  ctx.fillStyle="#fff";ctx.font="bold 15px sans-serif";ctx.textAlign="left";
+  ctx.fillText("✦ Shards "+shards.filter(s=>s.got).length+" / 8    🪙 "+player.gold+"    🧪 "+player.potions+" (H)",34,114);
+  const b=biomeAt(player.x,player.y);
+  ctx.textAlign="center";ctx.font="bold 19px sans-serif";
+  ctx.shadowColor="rgba(0,0,0,.65)";ctx.shadowBlur=6;ctx.fillStyle="#fff";
+  ctx.fillText(b.name,W/2,36);ctx.shadowBlur=0;
+  if(questT>0){ctx.globalAlpha=clamp(questT,0,1);
+    ctx.fillStyle="rgba(8,12,30,.68)";const tw=ctx.measureText(questMsg).width+44;
+    rr2(W/2-tw/2,52,tw,34,9);ctx.fill();ctx.fillStyle="#ffe9a8";ctx.font="bold 16px sans-serif";
+    ctx.fillText(questMsg,W/2,74);ctx.globalAlpha=1;}
+  ctx.fillStyle="rgba(255,255,255,.75)";ctx.font="13px sans-serif";ctx.textAlign="left";
+  ctx.fillText("WASD move · Shift sprint · Space/Click attack · E chest · H potion · P pause",22,H-16);
+  ctx.textAlign="right";ctx.fillText(fmtTime(time),W-22,H-16);
+  drawMinimap();
+  // off-screen shard arrows
+  for(const s of shards){if(s.got)continue;const sx=s.x-cam.x,sy=s.y-cam.y;
+    if(sx>0&&sx<W&&sy>0&&sy<H)continue;
+    const a=Math.atan2(sy-H/2,sx-W/2);
+    const ax=clamp(sx,44,W-44),ay=clamp(sy,100,H-60);
+    ctx.save();ctx.translate(ax,ay);ctx.rotate(a);ctx.fillStyle="rgba(150,240,255,.92)";
+    ctx.beginPath();ctx.moveTo(15,0);ctx.lineTo(-8,-9);ctx.lineTo(-8,9);ctx.closePath();ctx.fill();ctx.restore();}
+}
+function drawMinimap(){
+  const mw=196,mh=144,mx=W-mw-20,my=20,sx=mw/WORLD.w,sy=mh/WORLD.h;
+  ctx.fillStyle="rgba(8,12,30,.66)";rr2(mx-5,my-5,mw+10,mh+10,10);ctx.fill();
+  for(const b of biomes){ctx.fillStyle=b.c1;ctx.globalAlpha=0.85;
+    ctx.fillRect(mx+b.x*sx,my+b.y*sy,b.w*sx,b.h*sy);}
+  ctx.globalAlpha=1;ctx.fillStyle="#fff";ctx.beginPath();
+  ctx.arc(mx+shrine.x*sx,my+shrine.y*sy,4.5,0,6.29);ctx.fill();
+  for(const s of shards)if(!s.got){ctx.fillStyle="#8ff4ff";ctx.beginPath();
+    ctx.arc(mx+s.x*sx,my+s.y*sy,3.6+Math.sin(time*5)*1.1,0,6.29);ctx.fill();}
+  ctx.fillStyle="#ffe066";ctx.strokeStyle="#7a5a00";ctx.lineWidth=1.6;ctx.beginPath();
+  ctx.arc(mx+player.x*sx,my+player.y*sy,5,0,6.29);ctx.fill();ctx.stroke();
+  ctx.strokeStyle="rgba(255,255,255,.4)";ctx.lineWidth=1;
+  ctx.strokeRect(mx+cam.x*sx,my+cam.y*sy,W*sx,H*sy);
+}
+function overlay(title,sub){
+  ctx.fillStyle="rgba(6,9,28,.72)";ctx.fillRect(0,0,W,H);
+  ctx.textAlign="center";ctx.fillStyle="#fff";
+  ctx.font="bold 54px Georgia,serif";ctx.shadowColor="rgba(110,220,255,.9)";ctx.shadowBlur=26;
+  ctx.fillText(title,W/2,H/2-30);ctx.shadowBlur=0;
+  ctx.font="19px sans-serif";ctx.fillStyle="#dbe9ff";
+  sub.split("\n").forEach((ln,i)=>ctx.fillText(ln,W/2,H/2+22+i*30));
+}
+function drawTitle(){
+  // aurora sky banner over the living world
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"rgba(8,12,44,.88)");g.addColorStop(0.55,"rgba(10,20,60,.55)");
+  g.addColorStop(1,"rgba(6,9,28,.82)");ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  for(let i=0;i<130;i++){const x=(i*197)%W,y=(i*89)%330;
+    ctx.fillStyle="rgba(255,255,255,"+(0.35+0.6*Math.abs(Math.sin(time*1.6+i)))+")";
+    ctx.beginPath();ctx.arc(x,y,i%7===0?2:1.2,0,6.29);ctx.fill();}
+  for(let band=0;band<4;band++){ctx.beginPath();
+    for(let x=0;x<=W;x+=24){const y=86+band*40+Math.sin(x*0.005+time*0.8+band*1.6)*34;
+      x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);}
+    ctx.strokeStyle=["rgba(80,255,185,.5)","rgba(80,205,255,.45)","rgba(170,110,255,.4)","rgba(255,140,220,.3)"][band];
+    ctx.lineWidth=26-band*4;ctx.stroke();}
+  ctx.textAlign="center";
+  ctx.font="bold 92px Georgia,serif";ctx.fillStyle="#ffffff";
+  ctx.shadowColor="rgba(110,230,255,.95)";ctx.shadowBlur=34;
+  ctx.fillText("AURORA VALE",W/2,300);ctx.shadowBlur=0;
+  ctx.font="24px Georgia,serif";ctx.fillStyle="#cfe9ff";
+  ctx.fillText("An open-world adventure in a single HTML file",W/2,344);
+  ctx.font="18px sans-serif";ctx.fillStyle="#eaf6ff";
+  ctx.fillText("Explore 5 biomes · Recover 8 Star Shards · Slay the guardians · Reopen the portal",W/2,398);
+  const pulse=0.72+Math.sin(time*3.4)*0.28;
+  ctx.globalAlpha=pulse;ctx.font="bold 27px sans-serif";ctx.fillStyle="#ffe9a8";
+  ctx.fillText("▶  Press ENTER or Click to begin",W/2,478);ctx.globalAlpha=1;
+  ctx.font="16px sans-serif";ctx.fillStyle="rgba(230,242,255,.88)";
+  ctx.fillText("WASD / Arrows — move      Shift — sprint      Space / J / Click — attack",W/2,548);
+  ctx.fillText("E — open chest      H — drink potion      P — pause      M — mute",W/2,578);
+  ctx.fillStyle="rgba(200,225,255,.65)";ctx.font="14px sans-serif";
+  ctx.fillText("Original game · Pure HTML5 Canvas + JavaScript · No downloads, runs offline",W/2,650);
+}
+
+/* ---------- Main loop ---------- */
+let last=performance.now();
+function frame(now){const dt=Math.min(0.05,(now-last)/1000);last=now;
+  update(dt);render();requestAnimationFrame(frame);}
+requestAnimationFrame(frame);
+// Exposed for automated smoke tests
+window.__game={player,enemies:()=>enemies,shards,state:()=>state,startGame,attack,update};
+</script>
+</body>
+</html>
